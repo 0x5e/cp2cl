@@ -240,6 +240,18 @@ firmware: app buildroot-image
 				&& make -C /opt/buildroot O=/build BR2_EXTERNAL=/src/buildroot linux-configure \
 				&& $(BR_CACHE) modules \
 				&& make -C /opt/buildroot O=/build -j$$(nproc)"'
+	@# The one thing inside the image that a successful `make` does not prove:
+	@# the MFi pair. `cp2cl.mk` copies it straight out of the checkout, and a
+	@# container that cannot read it there — a 0700 directory owned by another
+	@# uid, say — finds nothing and says nothing, which is how v0.16.3 shipped
+	@# images whose /etc/cp2cl was empty and whose phones refused to
+	@# authenticate. Checked here, before the image is written out, because a
+	@# card that cannot authenticate is not a build that should be kept.
+	docker run --rm -u 0:0 -v $(BR_VOL):/build $(BR_IMAGE) sh -c \
+		'test -s /build/target/etc/cp2cl/identity.pk8 \
+			&& test -s /build/target/etc/cp2cl/certificate.p7b \
+			|| { echo "firmware: /build/target/etc/cp2cl has no MFi pair — the phone would reject every session" 1>&2; \
+				ls -l /build/target/etc/cp2cl 1>&2; exit 1; }'
 	docker run --rm -u $(UID_GID) -v $(BR_VOL):/build -v "$(CURDIR)/$(DIST)":/out \
 		$(BR_IMAGE) sh -c 'cat /build/images/$(PACKED) > /out/firmware/$(notdir $(FW))'
 	@echo "image: $(FW)"

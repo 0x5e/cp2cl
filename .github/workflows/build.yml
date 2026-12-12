@@ -114,11 +114,20 @@ jobs:
         env:
           MFI_IDENTITY_PK8: ${{ secrets.MFI_IDENTITY_PK8 }}
           MFI_CERTIFICATE_P7B: ${{ secrets.MFI_CERTIFICATE_P7B }}
+        # Readable by the container's `builder` (uid 1000), not just by this
+        # step: the build runs as that uid over a read-only mount of the
+        # checkout, and `cp2cl.mk` looks for these two files there. Written by
+        # a 077 umask into a 0700 directory it owned, they answer EACCES to
+        # every uid but this one — so the package step found nothing, skipped
+        # them without a word, and shipped an image whose /etc/cp2cl was empty.
+        # The modes are set here rather than left to the umask, and the image's
+        # own copies are put back to 0600 by the package.
         run: |
-          umask 077
-          install -d -m 0700 authentication
+          umask 022
+          install -d -m 0755 authentication
           printf '%s' "$MFI_IDENTITY_PK8" | base64 -d > authentication/identity.pk8
           printf '%s' "$MFI_CERTIFICATE_P7B" | base64 -d > authentication/certificate.p7b
+          chmod 0644 authentication/identity.pk8 authentication/certificate.p7b
           test -s authentication/identity.pk8
           test -s authentication/certificate.p7b
       # Buildroot's downloads live in the build volume on a machine, and a runner

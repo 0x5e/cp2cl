@@ -50,6 +50,8 @@ define CP2CL_INSTALL_TARGET_CMDS
 	for f in $(CP2CL_CREDENTIAL_FILES); do \
 		if [ -f "$$f" ]; then \
 			$(INSTALL) -m 0600 "$$f" $(TARGET_DIR)/etc/cp2cl/; \
+		else \
+			echo "cp2cl: no $$f — the image will ship without MFi credentials" 1>&2; \
 		fi; \
 	done
 endef
