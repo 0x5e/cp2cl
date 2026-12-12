@@ -1246,6 +1246,10 @@ impl<W: AsyncWrite + Unpin> Session<'_, W> {
                 let now = Instant::now();
                 self.started_at = Some(now);
                 self.status.with(|s| s.carlife.encoding = true);
+                // From here the car is reading pictures, so a picture the queue
+                // had no room for is one it wanted and did not get: the queue is
+                // allowed to say so. Before this it is not — see `Video`.
+                self.ports.outlet.encoding(true);
                 // The start itself is what the car hears next, so the first
                 // heartbeat is only owed if no picture arrives within a period.
                 self.channel_touched = Some(now);
@@ -1269,6 +1273,9 @@ impl<W: AsyncWrite + Unpin> Session<'_, W> {
                 );
                 self.started_at = None;
                 self.status.with(|s| s.carlife.encoding = false);
+                // A paused car is not one to report a drop to: the pictures
+                // arriving now are thrown away by `send_video` all the same.
+                self.ports.outlet.encoding(false);
             }
             HU_VIDEO_ENCODER_FRAME_RATE_CHANGE => {
                 let asked = proto::decode_frame_rate(&message.body).unwrap_or(0);

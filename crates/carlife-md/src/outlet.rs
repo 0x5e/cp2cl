@@ -23,9 +23,10 @@ use crate::now_playing::NowPlaying;
 /// that falls behind glitches instead of accumulating latency.
 const BACKLOG: usize = 8;
 
-/// Which drops are reported: every one while what the queue does is being
-/// watched, and every hundredth once only the rate of them matters.
-const REPORT_EVERY: u64 = 1;
+/// Which drops are reported: every hundredth. One line is what says the queue
+/// is not keeping up — a line per frame says nothing a hundredth does not, and
+/// buries everything beside it.
+const REPORT_EVERY: u64 = 100;
 
 /// One coded picture on its way to the car.
 pub struct Frame {
@@ -53,6 +54,12 @@ pub struct Video {
     waiting: Mutex<Waiting>,
     /// Whether a session holds the queue: one car, one owner.
     taken: AtomicBool,
+    /// Whether the car has started its encoder, which is the only state in
+    /// which it wants pictures. A phone streams as soon as CarPlay is up, and
+    /// that is often before a car has said anything — the pictures it sends
+    /// then are thrown away by the session, so a drop says nothing about the
+    /// queue and is counted without a line.
+    encoding: AtomicBool,
     /// Wakes the reader when a picture arrives.
     ready: Notify,
     /// How many times the queue has asked for a keyframe. A counter rather than
@@ -75,6 +82,7 @@ impl Video {
                 dropped: 0,
             }),
             taken: AtomicBool::new(false),
+            encoding: AtomicBool::new(false),
             ready: Notify::new(),
             asks: watch::channel(0).0,
         }
@@ -116,12 +124,30 @@ impl Video {
         if broke {
             self.asks.send_modify(|asks| *asks = asks.wrapping_add(1));
         }
-        // Said on every `REPORT_EVERY`-th drop: one of them is what says the
-        // queue is not keeping up, and the rate is what says how badly. A
-        // stream that keeps arriving with nowhere to go would otherwise print
-        // a line per frame.
-        if count % REPORT_EVERY == 0 {
+        // Said on every `REPORT_EVERY`-th drop, once the car has asked for
+        // pictures: one of them is what says the queue is not keeping up, and
+        // the rate is what says how badly. A stream that keeps arriving with
+        // nowhere to go would otherwise print a line per frame — and a car
+        // that is still being waited for is exactly that, every start.
+        if count % REPORT_EVERY == 0 && self.encoding.load(Ordering::Relaxed) {
             tracing::warn!("carlife.outlet_backlog_dropped channel=video dropped={count}");
+        }
+    }
+
+    /// Says whether the car has started its encoder: the pictures are wanted
+    /// only then, which is what decides whether a drop is worth a line.
+    fn encoding(&self, running: bool) {
+        if !running {
+            self.encoding.store(false, Ordering::Relaxed);
+            return;
+        }
+        if self.encoding.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        // What was counted before the car asked was counted for nobody: a line
+        // says how far behind the car is, and that starts at nothing.
+        if let Ok(mut waiting) = self.waiting.lock() {
+            waiting.dropped = 0;
         }
     }
 
@@ -220,17 +246,26 @@ impl Outlet {
     }
 
     /// One car, one owner: a second call gets nothing. A session starts on an
-    /// empty queue, for the reason `Video` states.
+    /// empty queue, for the reason `Video` states, and with no encoder running:
+    /// it is the car that starts one, and it has not said anything yet.
     pub fn take_video(&self) -> Option<Arc<Video>> {
         if self.video.taken.swap(true, Ordering::Relaxed) {
             return None;
         }
+        self.video.encoding(false);
         self.video.clear();
         Some(self.video.clone())
     }
 
     pub fn return_video(&self) {
         self.video.taken.store(false, Ordering::Relaxed);
+    }
+
+    /// Says whether the car has started its encoder, which is when it wants
+    /// pictures — and the only time a picture the queue gave up on is news.
+    /// Said by the session, at the two messages that start and stop one.
+    pub fn encoding(&self, running: bool) {
+        self.video.encoding(running);
     }
 
     /// A request for a keyframe, for the session that can make one.
@@ -482,6 +517,74 @@ mod tests {
         // A session reading it is a session it is kept for.
         sink.video(vec![9], true);
         assert_eq!(video.recv().await.data, vec![9]);
+    }
+
+    /// A drop is reported only once the car has started its encoder. A phone
+    /// streams while CarPlay is still preconnecting and the car has said
+    /// nothing, and the session throws those pictures away: a queue filling
+    /// against a car that is not reading is one line per frame for an ordinary
+    /// start, and says nothing anybody can act on.
+    #[test]
+    fn a_drop_is_reported_once_the_car_wants_pictures_and_not_before() {
+        let outlet = Outlet::new();
+        let sink = outlet.sink();
+        let _video = outlet.take_video().expect("the video half");
+        // A queue's worth, and enough past it to cross the hundredth drop.
+        let overflowing = || {
+            for n in 0..BACKLOG as u64 + REPORT_EVERY {
+                sink.video(vec![0], n == 0);
+            }
+        };
+
+        let said = printed(overflowing);
+        assert!(
+            !said.contains("outlet_backlog_dropped"),
+            "nothing was said for a car that had asked for no picture: {said:?}"
+        );
+
+        // The same stream once the car is reading: the drop is the queue
+        // falling behind, and it starts counting at nothing, not at what was
+        // thrown away before.
+        outlet.encoding(true);
+        let said = printed(overflowing);
+        assert_eq!(
+            said.matches("outlet_backlog_dropped").count(),
+            1,
+            "one line for a hundred drops: {said:?}"
+        );
+        assert!(
+            said.contains("outlet_backlog_dropped channel=video dropped=100"),
+            "{said:?}"
+        );
+    }
+
+    /// The lines the queue prints while `what` runs, as the layer wrote them.
+    fn printed(what: impl FnOnce()) -> String {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let sink = seen.clone();
+        let layer = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || Capture(sink.clone()))
+            .finish();
+        tracing::subscriber::with_default(layer, what);
+        let lines = seen.lock().map(|seen| seen.clone()).unwrap_or_default();
+        String::from_utf8(lines).unwrap_or_default()
+    }
+
+    /// Where the layer writes: one buffer, read back once the lines are in it.
+    struct Capture(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Capture {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if let Ok(mut seen) = self.0.lock() {
+                seen.extend_from_slice(buf);
+            }
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
     }
 
     #[tokio::test]
