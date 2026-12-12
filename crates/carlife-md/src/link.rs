@@ -36,8 +36,15 @@ pub trait Delegate: Send + Sync {
     /// page can change it while the program runs.
     fn screen_chosen(&self) -> ScreenOverride;
 
-    /// What the channel table says about the panel behind this channel number.
+    /// What the channel table says about the screen behind this channel number.
     fn channel_entry(&self, channel: Option<&str>) -> ChannelEntry;
+
+    /// The panel the page's physical size is worked out over, read again for
+    /// each session like the screen: the diagonal and the percent it is scaled
+    /// by. The default is the one a machine with no settings file has.
+    fn physical(&self) -> crate::machine::Physical {
+        crate::machine::Physical::default()
+    }
 }
 
 /// Where the car's position goes, as a block of NMEA sentences: either a fix or

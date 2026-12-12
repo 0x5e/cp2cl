@@ -21,8 +21,19 @@
 
 use std::path::{Path, PathBuf};
 
+use carplay_hu::machine::DEFAULT_PHYSICAL_INCH;
 use serde_json::{json, Value};
 use tracing::level_filters::LevelFilter;
+
+/// The lowest and highest scale the page offers, and the step between them. The
+/// scale is a percent rather than a factor so that the file reads as one.
+pub const SCALE_MIN: u32 = 50;
+pub const SCALE_MAX: u32 = 200;
+pub const SCALE_STEP: u32 = 5;
+
+/// The default scale: the panel's own size, with nothing drawn larger or
+/// smaller on the phone's behalf.
+pub const DEFAULT_SCALE: u32 = carplay_hu::machine::DEFAULT_SCREEN_SCALE;
 
 /// What the program reads and writes: the credentials the firmware installs, and
 /// the two files a board with a volume links onto it.
@@ -197,6 +208,15 @@ pub struct Config {
     /// The screen the settings page picked. `main` reads it at startup and
     /// `carlife::gadget` again for each session; empty is the car's own screen.
     pub screen: Screen,
+    /// The panel's diagonal, in inches, as the page writes it. A string rather
+    /// than a number because the page edits text and the file should read as
+    /// one; `None` is the default, which is what the page's placeholder shows.
+    pub physical_size_inch: Option<String>,
+    /// The percent the physical size the phone is told is scaled by: 100 is the
+    /// panel's own size, and 150 tells the phone the panel is two-thirds as
+    /// large, so the same UI is drawn half again as big — a desktop's dpi
+    /// setting, with the resolution left as it is.
+    pub screen_scale: u32,
     /// What the last car that reached a session was served. Written by the run
     /// that had one, read by the next run to answer `/info` before a car is
     /// there; absent is a machine that has not had one.
@@ -213,9 +233,37 @@ impl Default for Config {
             log_level: LevelFilter::INFO,
             addr: "0.0.0.0:80".to_string(),
             screen: Screen::default(),
+            physical_size_inch: None,
+            screen_scale: DEFAULT_SCALE,
             last_carlife_conn: None,
         }
     }
+}
+
+impl Config {
+    /// The panel's diagonal in inches: what the file says, or the default. A
+    /// value that cannot be a size is the default here too, so nothing
+    /// downstream has to ask whether it is one.
+    pub fn physical_inch(&self) -> f32 {
+        self.physical_size_inch
+            .as_deref()
+            .and_then(|text| text.parse::<f32>().ok())
+            .filter(|inch| usable_inch(*inch))
+            .unwrap_or(DEFAULT_PHYSICAL_INCH)
+    }
+}
+
+/// Whether `text` is a size a panel can be: a positive number of inches, no
+/// larger than a hundred.
+pub fn inch_value(text: &str) -> Option<String> {
+    let inch = text.trim().parse::<f32>().ok()?;
+    usable_inch(inch).then(|| text.trim().to_string())
+}
+
+/// The one test both readers of a diagonal share: a positive, finite number of
+/// inches within the range a panel could be.
+fn usable_inch(inch: f32) -> bool {
+    inch.is_finite() && inch > 0.0 && inch <= 100.0
 }
 
 /// The file as it stands; anything unreadable is the defaults.
@@ -337,11 +385,49 @@ fn from_value(value: &Value) -> Config {
     let defaults = Config::default();
     Config {
         screen: screen_of(&value["screen"]),
+        physical_size_inch: inch_of(value),
+        screen_scale: scale_of(value),
         last_carlife_conn: last_connection(&value["last_carlife_conn"]),
         log_level: level(value, defaults.log_level),
         wifi_iface: text(value, "wifi_iface", &defaults.wifi_iface),
         bt_adapter: text(value, "bt_adapter", &defaults.bt_adapter),
         addr: text(value, "addr", &defaults.addr),
+    }
+}
+
+/// The panel's diagonal, from a field the file writes as text. A number in its
+/// place, or a size that cannot be one, is left out rather than kept.
+fn inch_of(object: &Value) -> Option<String> {
+    match &object["physical_size_inch"] {
+        Value::Null => None,
+        Value::String(text) => match inch_value(text) {
+            Some(inch) => Some(inch),
+            None => {
+                tracing::warn!("settings.ignored field=physical_size_inch value={text}");
+                None
+            }
+        },
+        value => {
+            tracing::warn!("settings.ignored field=physical_size_inch value={value}");
+            None
+        }
+    }
+}
+
+/// The scale, from a percent. One outside the range the page offers is reported
+/// and left at the default: a size computed from a scale that cannot be used is
+/// worse than the panel's own.
+fn scale_of(object: &Value) -> u32 {
+    let value = &object["screen_scale"];
+    if value.is_null() {
+        return DEFAULT_SCALE;
+    }
+    match value.as_u64().and_then(|value| u32::try_from(value).ok()) {
+        Some(scale) if (SCALE_MIN..=SCALE_MAX).contains(&scale) => scale,
+        _ => {
+            tracing::warn!("settings.ignored field=screen_scale value={value}");
+            DEFAULT_SCALE
+        }
     }
 }
 
@@ -473,6 +559,8 @@ pub(crate) fn json(config: &Config) -> Value {
         "wifi_iface": config.wifi_iface,
         "bt_adapter": config.bt_adapter,
         "addr": config.addr,
+        "physical_size_inch": config.physical_size_inch,
+        "screen_scale": config.screen_scale,
     })
 }
 
@@ -610,6 +698,42 @@ mod tests {
         // 空文档，与根本不是这个形状的。
         assert_eq!(from_value(&json!({})).screen, Screen::default());
         assert_eq!(from_value(&json!({ "screen": 3 })).screen, Screen::default());
+    }
+
+    /// 物理尺寸与缩放：写下去的就是读回来的，写错的留在默认上。
+    #[test]
+    fn the_panel_size_and_scale_are_read_by_their_names() {
+        let written = json!({
+            "physical_size_inch": " 15.6 ",
+            "screen_scale": 150,
+        });
+        let read = from_value(&written);
+        assert_eq!(read.physical_size_inch.as_deref(), Some("15.6"), "trimmed");
+        assert_eq!(read.screen_scale, 150);
+        assert_eq!(read.physical_inch(), 15.6);
+        assert_eq!(from_value(&json(&read)), read, "written back as it was read");
+
+        // 没写的、写错的都是默认：12.3 英寸与 100%。
+        for nothing in [
+            json!({}),
+            json!({ "physical_size_inch": null, "screen_scale": null }),
+            json!({ "physical_size_inch": 12.3 }),
+            json!({ "physical_size_inch": "" }),
+            json!({ "physical_size_inch": "twelve" }),
+            json!({ "physical_size_inch": "0" }),
+            json!({ "physical_size_inch": "101" }),
+            json!({ "screen_scale": 45 }),
+            json!({ "screen_scale": 205 }),
+            json!({ "screen_scale": "100" }),
+        ] {
+            let read = from_value(&nothing);
+            assert_eq!(read.physical_size_inch, None, "{nothing} is no size");
+            assert_eq!(read.screen_scale, DEFAULT_SCALE, "{nothing} is the default scale");
+            assert_eq!(read.physical_inch(), DEFAULT_PHYSICAL_INCH);
+        }
+
+        // 文件按写下来的用：页面不提供的那个百分比照样生效。
+        assert_eq!(from_value(&json!({ "screen_scale": 195 })).screen_scale, 195);
     }
 
     /// 读不了的文件就是默认值，不是失败。

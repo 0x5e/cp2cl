@@ -42,19 +42,24 @@ pub async fn get() -> Response {
     json_answer(StatusCode::OK, answer())
 }
 
-/// The same file, written. A body that is not a size or a rate is a `400` rather
-/// than a file nobody can serve.
+/// The same file, written. A body that is not a size, a rate, a diagonal or a
+/// scale is a `400` rather than a file nobody can serve.
 pub async fn save(body: Bytes) -> Response {
-    let screen = match parse(&body) {
-        Ok(screen) => screen,
+    let patch = match parse(&body) {
+        Ok(patch) => patch,
         Err(e) => {
             tracing::warn!("web.settings_refused err={e}");
             return json_answer(StatusCode::BAD_REQUEST, json!({ "error": e }));
         }
     };
-    match save_screen(&screen) {
+    match save_settings(&patch) {
         Ok(()) => {
-            tracing::info!("web.settings_saved screen={screen} effect=restart");
+            tracing::info!(
+                "web.settings_saved screen={} physical_size_inch={} screen_scale={} effect=restart",
+                patch.screen,
+                patch.physical_size_inch.as_deref().unwrap_or("default"),
+                patch.screen_scale
+            );
             json_answer(StatusCode::OK, json!({ "ok": true }))
         }
         Err(e) => {
@@ -201,11 +206,14 @@ fn now() -> std::io::Result<()> {
     Ok(())
 }
 
-/// The file with the page's screen in it. The page edits a size and a rate and
-/// nothing else, so everything else in the file is kept as it stands.
-fn save_screen(screen: &Screen) -> std::io::Result<()> {
+/// The file with the page's screen in it. The page edits a size, a rate, the
+/// panel's diagonal and its scale, and nothing else: everything else in the
+/// file is kept as it stands.
+fn save_settings(patch: &Patch) -> std::io::Result<()> {
     let mut config = config::load();
-    config.screen = *screen;
+    config.screen = patch.screen;
+    config.physical_size_inch = patch.physical_size_inch.clone();
+    config.screen_scale = patch.screen_scale;
     config::save(&config)
 }
 
@@ -222,6 +230,18 @@ fn options() -> Value {
             }))
             .collect::<Vec<_>>(),
         "rates": RATES,
+        // The placeholder the diagonal's box carries, and the two ends of the
+        // scale's slider: the page draws what it is told here rather than
+        // keeping a default of its own.
+        "physical_size_inch": {
+            "default": carplay_hu::machine::DEFAULT_PHYSICAL_INCH.to_string(),
+        },
+        "screen_scale": {
+            "min": config::SCALE_MIN,
+            "max": config::SCALE_MAX,
+            "step": config::SCALE_STEP,
+            "default": config::DEFAULT_SCALE,
+        },
     })
 }
 
@@ -232,9 +252,18 @@ fn answer() -> Value {
     body
 }
 
+/// What the page writes: the screen, the panel's diagonal and its scale.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Patch {
+    screen: Screen,
+    /// `None` is the default, which is what the page's placeholder shows.
+    physical_size_inch: Option<String>,
+    screen_scale: u32,
+}
+
 /// What a `POST` body asks for, or why it cannot be served: the same values the
 /// file can hold, so a size put in by hand can be saved back.
-fn parse(body: &[u8]) -> Result<Screen, String> {
+fn parse(body: &[u8]) -> Result<Patch, String> {
     let value: Value = serde_json::from_slice(body).map_err(|_| "请求体不是 JSON".to_string())?;
     if !value.is_object() {
         return Err("请求体必须是一个对象".to_string());
@@ -259,7 +288,47 @@ fn parse(body: &[u8]) -> Result<Screen, String> {
         None => None,
     };
 
-    Ok(Screen { resolution, fps })
+    Ok(Patch {
+        screen: Screen { resolution, fps },
+        physical_size_inch: inch(&value["physical_size_inch"])?,
+        screen_scale: scale(&value["screen_scale"])?,
+    })
+}
+
+/// A diagonal, from the text box. Empty is the default; anything else has to be
+/// a size a panel can be, because a value the phone is told cannot be one is a
+/// picture at a scale nobody asked for.
+fn inch(value: &Value) -> Result<Option<String>, String> {
+    match value {
+        Value::Null => Ok(None),
+        Value::String(text) if text.trim().is_empty() => Ok(None),
+        Value::String(text) => config::inch_value(text)
+            .map(Some)
+            .ok_or_else(|| "物理尺寸必须是 0 到 100 之间的英寸数，例如 12.3".to_string()),
+        _ => Err("物理尺寸必须是字符串，例如 \"12.3\"".to_string()),
+    }
+}
+
+/// A scale, from the slider: one of the percents it offers, 50 to 200 by five.
+fn scale(value: &Value) -> Result<u32, String> {
+    if value.is_null() {
+        return Ok(config::DEFAULT_SCALE);
+    }
+    let percent = value
+        .as_u64()
+        .and_then(|percent| u32::try_from(percent).ok())
+        .ok_or_else(|| "缩放必须是整数百分比".to_string())?;
+    let offered = (config::SCALE_MIN..=config::SCALE_MAX).contains(&percent)
+        && percent % config::SCALE_STEP == 0;
+    if !offered {
+        return Err(format!(
+            "缩放必须在 {}% 到 {}% 之间，且是 {}% 的整数倍",
+            config::SCALE_MIN,
+            config::SCALE_MAX,
+            config::SCALE_STEP
+        ));
+    }
+    Ok(percent)
 }
 
 /// One field, which may be absent or `null` and must be a number otherwise.
@@ -278,12 +347,21 @@ fn present(screen: &Value, key: &str) -> Result<Option<u32>, String> {
 mod tests {
     use super::*;
 
-    /// 一份只有屏幕设成 `screen` 的文档。
+    /// 一份只有屏幕设成 `screen` 的文档，物理尺寸与缩放都是默认。
     fn written(screen: Screen) -> Value {
         config::json(&config::Config {
             screen,
             ..config::Config::default()
         })
+    }
+
+    /// 页面写下来的东西，按 `Patch` 的形状。
+    fn patch(screen: Screen) -> Patch {
+        Patch {
+            screen,
+            physical_size_inch: None,
+            screen_scale: config::DEFAULT_SCALE,
+        }
     }
 
     /// 页面能写下来的就是文件能放下的：手改的值存得回去。
@@ -298,14 +376,14 @@ mod tests {
             }),
             fps: Some(60),
         };
-        assert_eq!(parse(&body(written(full))), Ok(full));
-        assert_eq!(parse(&body(json!({ "screen": {} }))), Ok(Screen::default()));
+        assert_eq!(parse(&body(written(full))), Ok(patch(full)));
+        assert_eq!(parse(&body(json!({ "screen": {} }))), Ok(patch(Screen::default())));
         assert_eq!(
             parse(&body(json!({ "screen": { "fps": 30 } }))),
-            Ok(Screen {
+            Ok(patch(Screen {
                 resolution: None,
                 fps: Some(30)
-            }),
+            })),
             "an absent size is 默认"
         );
 
@@ -318,7 +396,7 @@ mod tests {
         };
         assert_eq!(
             parse(&body(written(edited))),
-            Ok(edited),
+            Ok(patch(edited)),
             "a size and a rate the page does not list are the file's own"
         );
 
@@ -336,6 +414,50 @@ mod tests {
         assert!(parse(b"not json").is_err());
     }
 
+    /// 物理尺寸是字符串，缩放是 50–200 之间 5 的整数倍：页面能选的就是后端收的，
+    /// 其余都拒掉而不是写进文件。
+    #[test]
+    fn the_panel_size_is_text_and_the_scale_is_one_of_the_offered_percents() {
+        let body = |value: Value| serde_json::to_vec(&value).unwrap();
+
+        let parsed = parse(&body(json!({
+            "screen": {},
+            "physical_size_inch": " 15.6 ",
+            "screen_scale": 150,
+        })))
+        .expect("a diagonal and a scale the page offers");
+        assert_eq!(parsed.physical_size_inch.as_deref(), Some("15.6"), "trimmed");
+        assert_eq!(parsed.screen_scale, 150);
+
+        // 留空就是默认：输入框的占位值是后端给的，文件里不写。
+        for empty in [json!({ "physical_size_inch": null }), json!({ "physical_size_inch": "" })] {
+            let parsed = parse(&body(empty)).expect("empty is the default");
+            assert_eq!(parsed.physical_size_inch, None);
+            assert_eq!(parsed.screen_scale, config::DEFAULT_SCALE);
+        }
+
+        for bad in [
+            json!({ "physical_size_inch": 12.3 }),
+            json!({ "physical_size_inch": "twelve" }),
+            json!({ "physical_size_inch": "0" }),
+            json!({ "physical_size_inch": "-1" }),
+            json!({ "physical_size_inch": "101" }),
+        ] {
+            assert!(parse(&body(bad.clone())).is_err(), "{bad} is refused");
+        }
+
+        for bad in [
+            json!({ "screen_scale": 45 }),
+            json!({ "screen_scale": 205 }),
+            json!({ "screen_scale": 103 }),
+            json!({ "screen_scale": "100" }),
+        ] {
+            assert!(parse(&body(bad.clone())).is_err(), "{bad} is refused");
+        }
+        assert_eq!(parse(&body(json!({ "screen_scale": 50 }))).unwrap().screen_scale, 50);
+        assert_eq!(parse(&body(json!({ "screen_scale": 200 }))).unwrap().screen_scale, 200);
+    }
+
     /// 可选项就是引导页的那四个尺寸，少一个就要被拉长。
     #[test]
     fn the_choices_are_the_ones_the_guide_is_built_at() {
@@ -345,6 +467,16 @@ mod tests {
         assert_eq!(resolutions[0]["label"], "1280x720 (16:9)");
         assert_eq!(resolutions[3]["label"], "1920x720 (24:9)");
         assert_eq!(options["rates"], json!([30, 60]));
+
+        // 输入框的占位值与滑杆的两端也随答案一起给，页面自己不存一份。
+        assert_eq!(
+            options["physical_size_inch"]["default"],
+            carplay_hu::machine::DEFAULT_PHYSICAL_INCH.to_string()
+        );
+        assert_eq!(
+            options["screen_scale"],
+            json!({ "min": 50, "max": 200, "step": 5, "default": 100 })
+        );
 
         for (width, height, _) in RESOLUTIONS {
             let name = format!("guide/{width}x{height}.h264");

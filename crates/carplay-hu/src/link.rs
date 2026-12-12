@@ -49,4 +49,11 @@ pub trait Delegate: Send + Sync {
     /// the car's own desktop being asked for. Nothing here can act on it: the
     /// icon is drawn by the car, so only the car can answer.
     fn tapped(&self);
+
+    /// The panel the phone is told about, read again for each session because
+    /// the page can change it while the program runs. The default is the one
+    /// every machine without a settings file has.
+    fn physical(&self) -> crate::machine::Physical {
+        crate::machine::Physical::default()
+    }
 }

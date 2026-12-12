@@ -174,7 +174,17 @@ impl Delegate for Hooks {
                 height: preset.height,
                 fps: preset.fps,
             }),
-            ppi: entry.ppi,
+        }
+    }
+
+    /// The panel the page's physical size is worked out over, read again for
+    /// each session like the screen above. Both halves are handed the same two
+    /// numbers, so the page and the phone agree on how large the picture is.
+    fn physical(&self) -> carlife_md::machine::Physical {
+        let config = crate::config::load();
+        carlife_md::machine::Physical {
+            diagonal_inch: config.physical_inch(),
+            scale: config.screen_scale,
         }
     }
 }
@@ -201,6 +211,17 @@ impl carplay_hu::link::Delegate for Hooks {
     /// being asked for. Kept if the car is not waiting yet.
     fn tapped(&self) {
         self.home.notify_one();
+    }
+
+    /// The panel the phone is told about: the diagonal and the scale the page
+    /// set, read again for each session because both can change while the
+    /// program runs.
+    fn physical(&self) -> carplay_hu::machine::Physical {
+        let config = crate::config::load();
+        carplay_hu::machine::Physical {
+            diagonal_inch: config.physical_inch(),
+            scale: config.screen_scale,
+        }
     }
 }
 

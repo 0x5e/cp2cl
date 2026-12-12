@@ -30,7 +30,7 @@ use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 
 use super::auth;
-use crate::channels::{self, ChannelEntry};
+use crate::channels::ChannelEntry;
 use crate::link::Location;
 use crate::machine::Machine;
 use crate::media::{Media, Navi, Voice};
@@ -38,7 +38,7 @@ use crate::now_playing::{NowPlaying, Track};
 use crate::outlet::{Frame, Video};
 use crate::ports::Ports;
 use crate::press::{Command, TouchContact, PHONE_DROP, PHONE_HOOK_SWITCH, PHONE_MUTE};
-use crate::report::{Geometry, Report, Statistic};
+use crate::report::{Geometry, Physical, Report, Statistic};
 use crate::{frame, gps, names, proto};
 
 // What the car sends, by name — the numbers are CarLifeVehicleLib's
@@ -691,10 +691,10 @@ struct Session<'a, W> {
     /// the table and the car add up to, written here rather than kept beside the
     /// car's, so everything downstream reads one field.
     screen_in_force: Option<proto::VideoEncoderInfo>,
-    /// What the channel table says about the panel behind this car's number, once
-    /// that number has arrived: the size the phone is asked for, when the table
-    /// preconfigures one, and the density the panel's millimetres are worked out
-    /// at. Nothing has been said yet, so nothing is assumed but the default.
+    /// What the channel table says about the screen behind this car's number,
+    /// once that number has arrived: the size the phone is asked for, when the
+    /// table preconfigures one. Nothing has been said yet, so nothing is assumed
+    /// but the default.
     channel_entry: ChannelEntry,
     /// When the encoder started, which is what the video channel's timestamps
     /// are measured from.
@@ -973,19 +973,16 @@ impl<W: AsyncWrite + Unpin> Session<'_, W> {
                 self.ports.delegate.channel_id(Some(info.channel));
                 // What the table says about this car's panel. The number arrives
                 // here and nowhere else, so it is read here: the size is what
-                // stands in for the one the car will name, and the density is
-                // what the millimetres are worked out at. Nothing is reported
+                // stands in for the one the car will name. Nothing is reported
                 // from it — `INIT_DONE` is where the screen is settled, and it is
                 // settled in one place.
                 self.channel_entry = self.ports.delegate.channel_entry(Some(info.channel));
                 if let Some(preset) = self.channel_entry.preset {
                     tracing::info!(
-                        "carlife.panel_preset width={} height={} frameRate={} ppi={} \
-                         source=channel_map",
+                        "carlife.panel_preset width={} height={} frameRate={} source=channel_map",
                         preset.width,
                         preset.height,
-                        preset.fps,
-                        self.channel_entry.ppi
+                        preset.fps
                     );
                 }
                 // The other half of the authentication is owed on this number,
@@ -1205,14 +1202,19 @@ impl<W: AsyncWrite + Unpin> Session<'_, W> {
                 );
                 self.screen_in_force = Some(in_force);
                 // The panel is the car's, so its physical size is worked out
-                // here, from the size the phone is actually asked for and the
-                // density the table gives this car — 120 dpi where it says
-                // nothing. Nothing in the protocol carries a size.
-                let ppi = self.channel_entry.ppi;
-                let physical = (
-                    channels::millimetres(in_force.width as u32, ppi),
-                    channels::millimetres(in_force.height as u32, ppi),
-                );
+                // here, from the size the phone is actually asked for, the
+                // diagonal the operator set and the percent it is scaled by:
+                // the same number the CarPlay half reports to the phone.
+                // Nothing in the protocol carries a size.
+                let (width_mm, height_mm) = self
+                    .settings
+                    .physical
+                    .millimetres(in_force.width as u32, in_force.height as u32);
+                let physical = Physical {
+                    width_mm,
+                    height_mm,
+                    scale: self.settings.physical.scale,
+                };
                 self.status.with(|s| {
                     s.carlife.requested = Some(Geometry {
                         width: asked.width,
@@ -2498,7 +2500,6 @@ mod tests {
                         height: 720,
                         fps: 30,
                     }),
-                    ppi: crate::channels::DEFAULT_PPI,
                 },
                 _ => ChannelEntry::default(),
             }
@@ -3103,6 +3104,51 @@ mod tests {
             assert_eq!((agreed.width, agreed.height, agreed.fps), (1920, 720, 30));
             let asked = s.carlife.requested.expect("what the car asked for is kept");
             assert_eq!((asked.width, asked.height), (1280, 720));
+        });
+    }
+
+    /// 页面上的物理尺寸是手机被告诉的那个：对角线按协议里的分辨率拆开，再除以
+    /// 缩放百分比——比例越大，报给手机的尺寸越小，屏幕上的元素越大。
+    #[tokio::test]
+    async fn the_panel_size_reported_is_the_scaled_one() {
+        let cfg = Machine {
+            physical: crate::machine::Physical {
+                diagonal_inch: 12.3,
+                scale: 150,
+            },
+            ..Machine::default()
+        };
+        let (device, pipe) = tokio::io::duplex(64 * 1024);
+
+        let car = tokio::spawn(async move {
+            let mut car = Car { pipe };
+            car.handshake_on(
+                "20062104",
+                asked(),
+                proto::VideoEncoderInfo {
+                    width: 1920,
+                    height: 720,
+                    frame_rate: 30,
+                },
+            )
+            .await;
+        });
+
+        let status = Arc::new(Report::new());
+        let watched = Watched::default();
+        let ports = ports(quiet(), &watched, home(), status.clone(), no_location());
+        run(device, &cfg, None, &ports)
+            .await
+            .expect("the session ends cleanly");
+        car.await.expect("the car saw its answer");
+
+        status.with(|s| {
+            let physical = s.carlife.physical.expect("the panel size is on the page");
+            assert_eq!(
+                (physical.width_mm, physical.height_mm, physical.scale),
+                (195, 73, 150),
+                "a 12.3-inch 1920x720 panel at 150%: a smaller panel told to the phone"
+            );
         });
     }
 

@@ -192,7 +192,15 @@ mod tests {
     /// 一份自己的，所以能选什么和后端收什么是同一份。
     #[test]
     fn the_page_reads_and_writes_the_settings_file() {
-        for said in ["分辨率", "帧率", "重置", "保存", "保存成功，重启生效"] {
+        for said in [
+            "分辨率",
+            "帧率",
+            "屏幕物理尺寸（英寸）",
+            "缩放",
+            "重置",
+            "保存",
+            "保存成功，重启生效",
+        ] {
             assert!(page_text().contains(said), "the page says {said}");
         }
         assert!(
@@ -210,6 +218,23 @@ mod tests {
         assert!(
             page_text().contains("data-manual"),
             "a value the choices do not list is shown as it is, not as 默认"
+        );
+        // The diagonal's placeholder and the slider's ends come with the answer
+        // too: the page carries no default of its own, so the number 12.3 is in
+        // one place — the code that answers.
+        for id in ["set-inch", "set-scale", "set-scale-value"] {
+            assert!(
+                page_text().contains(&format!("id=\"{id}\"")),
+                "the page has {id}"
+            );
+        }
+        assert!(
+            !page_text().contains("12.3"),
+            "the placeholder is the backend's default, not a copy in the page"
+        );
+        assert!(
+            page_text().contains("physical_size_inch") && page_text().contains("screen_scale"),
+            "both are written by name"
         );
     }
 

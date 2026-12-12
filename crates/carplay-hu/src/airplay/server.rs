@@ -30,7 +30,6 @@ use super::rtsp::{self, Request, Response, OCTET_CONTENT_TYPE, PAIRING_CONTENT_T
 use super::screen::{self, VideoReceiver};
 use super::tunnel;
 use crate::admission::{Admission, Side};
-use crate::channels;
 use crate::link::{Delegate, Link, Panel};
 use crate::wireless::Handover;
 use livi_runtime::vehicle::Vehicle;
@@ -1029,11 +1028,12 @@ impl Session {
         let fps = screen.fps;
         // The physical size is the other half of what the phone draws at: it
         // turns millimetres back into a dpi, and a wrong one is a picture at the
-        // wrong scale. No CarLife message carries a size, so the table says how
-        // dense the panel is — 120 dpi where it says nothing — and the size
-        // follows from that and the canvas above.
+        // wrong scale. No CarLife message carries a size, so the operator's
+        // diagonal and scale are what make it — over the canvas above, because
+        // that is the pixel count the phone is being asked for.
+        let physical = self.delegate.physical();
+        let (width_mm, height_mm) = physical.millimetres(width, height);
         let channel = self.channel_id.borrow().clone();
-        let ppi = channels::of(channel.as_deref()).ppi;
         // Reported before the answer goes out: this is the only place the two
         // halves meet — what the car said its screen is, and what the phone is
         // therefore asked to draw — and the page is where that is worth seeing.
@@ -1042,11 +1042,12 @@ impl Session {
                 width: screen.width,
                 height: screen.height,
                 fps,
-                ppi,
+                physical_inch: physical.diagonal_inch,
+                scale: physical.scale,
                 canvas_width: width,
                 canvas_height: height,
-                width_mm: channels::millimetres(width, ppi),
-                height_mm: channels::millimetres(height, ppi),
+                width_mm,
+                height_mm,
             });
         });
         let plist = info::build(&info::Static {
@@ -1056,14 +1057,18 @@ impl Session {
             width,
             height,
             fps,
-            ppi,
+            width_mm,
+            height_mm,
             channel,
         })
         .map_err(|e| e.to_string())?;
         // H.264 is the only family on offer: CarLife carries an elementary
         // stream and its head units decode `video/avc`.
         tracing::info!(
-            "carplay.airplay.info_answered width={width} height={height} fps={fps} ppi={ppi} codec={}",
+            "carplay.airplay.info_answered width={width} height={height} fps={fps} \
+             physical_inch={} scale={} width_mm={width_mm} height_mm={height_mm} codec={}",
+            physical.diagonal_inch,
+            physical.scale,
             screen::CODEC
         );
         Ok(Response::new(200).plist(plist))

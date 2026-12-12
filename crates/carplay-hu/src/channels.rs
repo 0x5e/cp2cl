@@ -8,23 +8,14 @@
 //!
 //! Read twice, once for the labels and once for the sizes to serve, and each
 //! reader keeps only its own field: an entry may name a label, a size, or both.
+//! The panel's physical size is not here: it is one machine-wide setting, in
+//! `config.json`, rather than something a channel number implies.
 
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
 /// The label under our icon when no channel has named one.
 pub const DEFAULT_LABEL: &str = "Car";
-
-/// The density a panel is taken to have when the channel table says nothing about
-/// it: 120 pixels per inch, which is what the 8-inch panels these head units
-/// carry work out to.
-///
-/// The density is what decides how finely the phone draws: the physical size it is
-/// told is turned back into a dpi, and inventing too large a size drops it to 1×
-/// and the picture goes blurry. The size in millimetres follows from this and the
-/// canvas, because no CarLife message carries one. A make that knows its own says
-/// so in its entry.
-pub const DEFAULT_PPI: u32 = 120;
 
 /// A size and rate a head unit's make is served at, from the `video` field of its
 /// entry in the channel table: `"1920x720@30"`.
@@ -42,24 +33,13 @@ pub struct Preset {
 
 /// What the channel table says about the panel behind a head unit's number.
 ///
-/// Both fields are optional and neither implies the other: a make may name the
-/// size to serve, the density of its panel, or both.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// The field is optional: a make may name the size to serve, or nothing at all.
+/// The panel's physical size is not the table's business — it is the operator's,
+/// in `config.json`, and the same for every head unit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ChannelEntry {
     /// The size and rate the phone is asked for, when the entry names one.
     pub preset: Option<Preset>,
-    /// The density the panel's millimetres are worked out at: the entry's own
-    /// `ppi` field, or [`DEFAULT_PPI`] where it names none.
-    pub ppi: u32,
-}
-
-impl Default for ChannelEntry {
-    fn default() -> Self {
-        Self {
-            preset: None,
-            ppi: DEFAULT_PPI,
-        }
-    }
 }
 
 /// The table as it is written, parsed.
@@ -102,7 +82,7 @@ pub fn label(channel: Option<&str>) -> &'static str {
 }
 
 /// The same table, keyed by the channel number, holding only the numbers that say
-/// something about their panel. The fields belong to the number rather than to
+/// something about their screen. The field belongs to the number rather than to
 /// the make: one make answers on several numbers, and only some of them are wrong
 /// about their screen.
 static CHANNEL_ENTRIES: OnceLock<HashMap<String, ChannelEntry>> = OnceLock::new();
@@ -116,28 +96,18 @@ fn channel_entries() -> &'static HashMap<String, ChannelEntry> {
                 let Some(id) = channel["id"].as_str() else {
                     continue;
                 };
-                let preset = channel["video"].as_str().and_then(parse_preset);
-                let ppi = channel["ppi"]
-                    .as_u64()
-                    .and_then(|density| u32::try_from(density).ok())
-                    .filter(|density| *density > 0);
-                if preset.is_none() && ppi.is_none() {
+                let Some(preset) = channel["video"].as_str().and_then(parse_preset) else {
                     continue;
-                }
-                let entry = ChannelEntry {
-                    preset,
-                    ppi: ppi.unwrap_or(DEFAULT_PPI),
                 };
-                entries.insert(id.trim().to_string(), entry);
+                entries.insert(id.trim().to_string(), ChannelEntry { preset: Some(preset) });
             }
         }
         entries
     })
 }
 
-/// What the table says about the panel behind `channel`. A number it does not
-/// hold, or no number at all, is the default: 120 pixels per inch, and the size
-/// the car itself asked for.
+/// What the table says about the screen behind `channel`. A number it does not
+/// hold, or no number at all, is the default: the size the car itself asked for.
 pub fn of(channel: Option<&str>) -> ChannelEntry {
     channel
         .and_then(|number| channel_entries().get(number.trim()))
@@ -163,14 +133,6 @@ fn parse_preset(text: &str) -> Option<Preset> {
     (preset.width > 0 && preset.height > 0 && preset.fps > 0).then_some(preset)
 }
 
-/// Pixels to millimetres at a density, in integer arithmetic: 25.4 millimetres to
-/// the inch. A density of zero would be a division by zero, so it is read as one
-/// pixel per inch — a physical size that large is what tells the phone to draw
-/// at 1×, which is what asking for it means.
-pub(crate) fn millimetres(pixels: u32, ppi: u32) -> u32 {
-    (pixels as u64 * 254 / (ppi.max(1) as u64 * 10)) as u32
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -189,10 +151,10 @@ mod tests {
         assert_eq!(label(None), DEFAULT_LABEL);
     }
 
-    /// A number the table gives a size or a density to is served at those, and one
-    /// it says nothing about gets the default size — whatever the car asked for —
-    /// and 120 dpi. The fields belong to the number, so another number of the same
-    /// make is not covered by them.
+    /// A number the table gives a size to is served at it, and one it says
+    /// nothing about gets the default size — whatever the car asked for. The
+    /// field belongs to the number, so another number of the same make is not
+    /// covered by it.
     #[test]
     fn a_number_names_the_panel_behind_it() {
         let mercedes = Preset {
@@ -203,8 +165,7 @@ mod tests {
         assert_eq!(
             of(Some("20062104")),
             ChannelEntry {
-                preset: Some(mercedes),
-                ppi: 120
+                preset: Some(mercedes)
             }
         );
         assert_eq!(
@@ -219,13 +180,7 @@ mod tests {
         );
         assert_eq!(of(Some("20062106")), ChannelEntry::default(), "not a number it answers on");
         assert_eq!(of(None), ChannelEntry::default());
-        assert_eq!(
-            ChannelEntry::default(),
-            ChannelEntry {
-                preset: None,
-                ppi: DEFAULT_PPI
-            }
-        );
+        assert_eq!(ChannelEntry::default(), ChannelEntry { preset: None });
 
         assert_eq!(parse_preset("1920x720@60"), Some(mercedes));
         assert_eq!(parse_preset(" 1920 X 720 @ 60 "), Some(mercedes));
@@ -237,7 +192,7 @@ mod tests {
     /// Every field the table carries has to be the thing it claims to be. These
     /// are the mistakes in a hand-written table that look like nothing happening:
     /// the field is there, it is not read, and the head unit is served what it
-    /// asked for at the default density.
+    /// asked for.
     #[test]
     fn every_field_the_table_carries_parses() {
         let mut fields = 0;
@@ -252,14 +207,10 @@ mod tests {
                         "{id} names a size that is not one: {field:?}"
                     );
                 }
-                if let Some(density) = channel.get("ppi") {
-                    fields += 1;
-                    let usable = density
-                        .as_u64()
-                        .and_then(|density| u32::try_from(density).ok())
-                        .is_some_and(|density| density > 0);
-                    assert!(usable, "{id} names a density that is not one: {density}");
-                }
+                assert!(
+                    channel.get("ppi").is_none(),
+                    "{id} names a density: the physical size is the operator's now"
+                );
             }
         }
         assert!(fields > 0, "at least one number names something");

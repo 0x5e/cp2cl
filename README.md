@@ -17,7 +17,8 @@ CarPlay to CarLife. 让 iPhone CarPlay 能够连接到 CarLife 车机。运行�
 - 支持有线、无线 CarPlay
 - 视频流纯转发，无编解码环节，低性能开销
 - 支持所有音频流：媒体、导航、通话（双向）、Siri（双向）
-- 支持智能缩放显示，开启后可显示3个小组件，应用列表3x5布局（默认为2个小组件，应用列表2x5布局）
+- 支持智能缩放显示
+- 支持DPI设置
 - 支持仪表盘媒体信息显示（含封面）
 - 适配车机图标与名称
 - 后台管理页，可查看状态、日志、设置
@@ -156,6 +157,8 @@ CarLife 车机端 - macOS 版：[CarLifePort](https://github.com/0x5e/CarLifePor
 | `bt_adapter` | `hci0` | 蓝牙适配器名称 |
 | `addr` | `0.0.0.0:80` | Web后台监听地址与端口 |
 | `screen` | — | 屏幕自定义参数：`width`, `height`, `fps` |
+| `physical_size_inch` | `12.3` | 屏幕物理尺寸（英寸） |
+| `screen_scale` | `100` | 屏幕缩放百分比 |
 | `last_carlife_conn` | — | 程序自动记录的上一次车机连接（渠道号、生效尺寸），用于开机预连接，无需手工填写 |
 
 例子：
@@ -165,7 +168,9 @@ CarLife 车机端 - macOS 版：[CarLifePort](https://github.com/0x5e/CarLifePor
   "wifi_iface": "wlan0",
   "bt_adapter": "hci0",
   "addr": "0.0.0.0:80",
-  "screen": { "width": 1920, "height": 720, "fps": 60 }
+  "screen": { "width": 1920, "height": 720, "fps": 60 },
+  "physical_size_inch": "12.3",
+  "screen_scale": 100
 }
 ```
 
@@ -173,7 +178,8 @@ MFi证书（`certificate.p7b`）、密钥（`identity.pk8`）文件可以在构�
 
 ## 已知问题
 - 初次无线 CarPlay 配对可能会超时（约15秒），也可能会失败多次，原因暂不明。
-- 方向盘右侧方向键无法完整支持。无论按上下还是左右，MBUX NTG6 车机都只会发送`KEYCODE_SELECTOR_NEXT`/`KEYCODE_SELECTOR_PREVIOUS`，无法辨别，只能按照滚轮“前/后”进行映射。
+- 受 NTG6 车机限制，方向盘「接听/挂断」键不支持。
+- 受 NTG6 车机限制，方向盘右侧方向键只能映射为「前进/后退」，而非「上/下/左/右」。
 - 受 CarLife 协议限制，无法根据车外环境光自动变化 CarPlay 浅色、深色模式。你可以在「CarPlay 设置页 - 外观」手动进行切换。
 
 ## 来源与许可

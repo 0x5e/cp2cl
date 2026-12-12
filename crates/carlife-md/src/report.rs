@@ -137,8 +137,10 @@ pub struct Carlife {
     /// What the head unit asked to be rendered at, and what we agreed to.
     pub requested: Option<Geometry>,
     pub agreed: Option<Geometry>,
-    /// What the agreed size works out to on the car's panel, in millimetres.
-    pub physical: Option<(u32, u32)>,
+    /// What the agreed size works out to on the car's panel, in millimetres, and
+    /// the percent it was scaled by: the size the phone is told, not the panel's
+    /// own when a scale is set.
+    pub physical: Option<Physical>,
     /// Whether the head unit has the encoder running.
     pub encoding: bool,
     /// The last frame rate the two ends agreed to.
@@ -184,6 +186,28 @@ pub struct Geometry {
 impl Geometry {
     fn json(&self) -> Value {
         json!({ "width": self.width, "height": self.height, "fps": self.fps })
+    }
+}
+
+/// The size the page shows on the car's side: what the agreed canvas works out
+/// to on the panel, and the percent it was scaled by.
+///
+/// The two numbers are the ones the phone is told, so the page and the picture
+/// agree: a size that is not the panel's own says the percent that made it so.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Physical {
+    pub width_mm: u32,
+    pub height_mm: u32,
+    pub scale: u32,
+}
+
+impl Physical {
+    fn json(&self) -> Value {
+        json!({
+            "width_mm": self.width_mm,
+            "height_mm": self.height_mm,
+            "scale": self.scale,
+        })
     }
 }
 
@@ -282,10 +306,7 @@ impl Carlife {
             "accepted": self.accepted,
             "requested": self.requested.as_ref().map(Geometry::json),
             "agreed": self.agreed.as_ref().map(Geometry::json),
-            "physical": self.physical.map(|(width_mm, height_mm)| json!({
-                "width_mm": width_mm,
-                "height_mm": height_mm,
-            })),
+            "physical": self.physical.as_ref().map(Physical::json),
             "encoding": self.encoding,
             "frame_rate": self.frame_rate,
             "features": self

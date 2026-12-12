@@ -218,6 +218,7 @@ impl<'a> Md<'a> {
                             // it is read again for each session.
                             let mut settings = settings.clone();
                             settings.screen = ports.delegate.screen_chosen();
+                            settings.physical = ports.delegate.physical();
                             if let Err(e) =
                                 session::run(pair, &settings, auth.clone(), ports).await
                             {

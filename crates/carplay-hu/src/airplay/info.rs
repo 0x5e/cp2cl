@@ -44,9 +44,10 @@ pub struct Static {
     pub width: u32,
     pub height: u32,
     pub fps: u32,
-    /// The display's density, in pixels per inch. The physical size the phone is
-    /// told follows from it and the canvas above.
-    pub ppi: u32,
+    /// The physical size the phone is told, in millimetres: the operator's
+    /// diagonal and scale worked out over the canvas above.
+    pub width_mm: u32,
+    pub height_mm: u32,
     /// The channel number the head unit reported, when it has reported one. It
     /// picks the label and the icon the phone shows for us on its CarPlay
     /// screen.
@@ -252,12 +253,9 @@ fn audio_formats(rate: u32) -> Value {
 }
 
 fn display_entry(s: &Static) -> Value {
-    // How finely the phone draws is a dpi, and a dpi is a pixel count over a
-    // physical size. The pixels are the car's, and the density is the operator's:
-    // the size that goes to the phone is what the two of them make.
-    let width_mm = channels::millimetres(s.width, s.ppi);
-    let height_mm = channels::millimetres(s.height, s.ppi);
-
+    // The size is the operator's rather than derived here: the diagonal and the
+    // scale are what make it, and the caller works them out over the canvas the
+    // numbers above describe.
     let mut d = Dictionary::new();
     d.insert("uuid".into(), Value::String(MAIN_UUID.into()));
     d.insert(
@@ -267,8 +265,8 @@ fn display_entry(s: &Static) -> Value {
     d.insert("maxFPS".into(), Value::Integer(s.fps.into()));
     d.insert("widthPixels".into(), Value::Integer(s.width.into()));
     d.insert("heightPixels".into(), Value::Integer(s.height.into()));
-    d.insert("widthPhysical".into(), Value::Integer(width_mm.into()));
-    d.insert("heightPhysical".into(), Value::Integer(height_mm.into()));
+    d.insert("widthPhysical".into(), Value::Integer(s.width_mm.into()));
+    d.insert("heightPhysical".into(), Value::Integer(s.height_mm.into()));
     d.insert(
         "features".into(),
         Value::Integer((DISPLAY_HIGH_FIDELITY_TOUCH | DISPLAY_KNOBS).into()),

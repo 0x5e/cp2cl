@@ -274,9 +274,10 @@ pub struct Rendering {
     pub width: u32,
     pub height: u32,
     pub fps: u32,
-    /// The density the physical size was derived from: the channel table's `ppi`
-    /// for this car, or its 120 dpi default.
-    pub ppi: u32,
+    /// The panel diagonal the physical size was worked out over, in inches, and
+    /// the percent it was scaled by: the operator's two settings.
+    pub physical_inch: f32,
+    pub scale: u32,
     /// The canvas the phone actually draws on, which is larger than the panel
     /// when a UI scale is set. Equal to the panel at the default scale.
     pub canvas_width: u32,
@@ -369,7 +370,8 @@ impl Carplay {
                 "width": s.width,
                 "height": s.height,
                 "fps": s.fps,
-                "ppi": s.ppi,
+                "physical_inch": s.physical_inch,
+                "scale": s.scale,
                 "canvas_width": s.canvas_width,
                 "canvas_height": s.canvas_height,
                 "width_mm": s.width_mm,

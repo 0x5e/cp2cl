@@ -88,6 +88,16 @@
     color:var(--weui-FG-0);background:none;-webkit-appearance:none;appearance:none}
   .weui-btn-area{margin-top:26px;display:flex;justify-content:center;gap:12px}
   .weui-btn-area .weui-btn{margin:0;min-width:0;width:136px}
+  /* The two numbers that make the physical size: a box for the diagonal and a
+     slider for the percent, with the percent read beside it — a slider alone
+     says where it is but not by how much. */
+  .weui-cell__ft .weui-input{text-align:right;font:inherit;font-size:14px;
+    border:0;background:none;color:var(--weui-FG-0)}
+  .scale{display:flex;align-items:center;gap:10px;width:100%}
+  .scale input[type=range]{flex:1 1 auto;min-width:0;margin:0;
+    accent-color:var(--weui-BRAND)}
+  .scale-value{min-width:44px;text-align:right;color:var(--weui-FG-0);
+    font-size:14px;font-variant-numeric:tabular-nums}
   #set-restart,#set-reboot,#set-reset-all{width:284px}
   /* The dialog is shown by taking `hidden` off, so the two rules that lay it
      out have to give way to it. */
@@ -146,6 +156,29 @@
       <div class="weui-cell weui-cell_select">
         <div class="weui-cell__bd"><p>帧率</p></div>
         <div class="weui-cell__ft"><select class="weui-select" id="set-rate"></select></div>
+      </div>
+      <!-- The panel's diagonal and the scale the phone is told: the size that
+           goes out is the two of them worked out over the resolution above, so
+           neither is a property of the car. The placeholder is the backend's
+           default rather than one of the page's own. The slider is the dpi
+           setting a desktop has: a larger percent is a smaller size told to the
+           phone, and so a larger picture at the same resolution. -->
+      <div class="weui-cell">
+        <div class="weui-cell__bd"><p>屏幕物理尺寸（英寸）</p></div>
+        <div class="weui-cell__ft">
+          <input class="weui-input inch" id="set-inch" type="number" inputmode="decimal"
+                 step="0.1" min="1" max="100">
+        </div>
+      </div>
+      <div class="weui-cell">
+        <div class="weui-cell__bd"><p>缩放</p></div>
+        <div class="weui-cell__ft">
+          <span class="scale">
+            <input type="range" id="set-scale" min="50" max="200" step="5" value="100"
+                   aria-label="缩放">
+            <b class="scale-value" id="set-scale-value">100%</b>
+          </span>
+        </div>
       </div>
     </div>
     <div class="weui-btn-area">
@@ -316,6 +349,8 @@ const CARLIFE_ROWS = [
   ["音频编码", d => d.media
     ? detail("PCM", bits(d.media.bits), rate(d.media.rate), channels(d.media.channels))
     : null],
+  // The size the phone is told, which is the panel's own only at 100%: a scale
+  // above that is a smaller number here and a larger picture on the screen.
   ["物理尺寸", d => d.physical
     ? d.physical.width_mm + " × " + d.physical.height_mm + " mm"
     : null],
@@ -747,6 +782,9 @@ async function logTick() {
 
 const resolutionPick = document.getElementById("set-resolution");
 const ratePick = document.getElementById("set-rate");
+const inchInput = document.getElementById("set-inch");
+const scaleInput = document.getElementById("set-scale");
+const scaleValue = document.getElementById("set-scale-value");
 const setStamp = document.getElementById("set-stamp");
 const toast = document.getElementById("toast");
 const toastText = document.getElementById("toast-text");
@@ -754,6 +792,9 @@ const toastText = document.getElementById("toast-text");
 let saved = null;
 let settingsRead = false;
 let toastTimer = null;
+// The percent the slider opens at when neither the file nor the answer names
+// one; it is replaced by the backend's default as soon as settings are read.
+let scaleDefault = 100;
 
 function choices(pick, entries) {
   pick.textContent = "";
@@ -777,13 +818,23 @@ function pickValue(pick, value, unit) {
   pick.value = value;
 }
 
-function shown(screen) {
-  const size = screen && screen.width && screen.height
+function shown(settings) {
+  const screen = settings || {};
+  const size = screen.width && screen.height
     ? screen.width + "x" + screen.height
     : "";
-  const fps = screen && screen.fps ? String(screen.fps) : "";
+  const fps = screen.fps ? String(screen.fps) : "";
   pickValue(resolutionPick, size, "");
   pickValue(ratePick, fps, " fps");
+  // An empty box is the default, which is what the placeholder says: the
+  // number comes with the answer rather than from the page.
+  inchInput.value = screen.physical_size_inch || "";
+  scaleInput.value = String(screen.screen_scale || scaleDefault);
+  scaleValue.textContent = scaleInput.value + "%";
+}
+
+function scaleChanged() {
+  scaleValue.textContent = scaleInput.value + "%";
 }
 
 async function loadSettings() {
@@ -796,10 +847,21 @@ async function loadSettings() {
     choices(resolutionPick, (options.resolutions || []).map(
       r => [r.width + "x" + r.height, r.label]));
     choices(ratePick, (options.rates || []).map(f => [String(f), f + " fps"]));
+    // The diagonal's placeholder and the slider's ends are the backend's: one
+    // list of what can be picked, and no copy of it in the page.
+    const inchOptions = options.physical_size_inch || {};
+    const scaleOptions = options.screen_scale || {};
+    inchInput.placeholder = inchOptions.default || "";
+    for (const [key, value] of [
+      ["min", scaleOptions.min], ["max", scaleOptions.max], ["step", scaleOptions.step],
+    ]) if (value !== undefined && value !== null) scaleInput[key] = value;
+    scaleDefault = scaleOptions.default || 100;
     saved = {
       width: screen.width ?? null,
       height: screen.height ?? null,
       fps: screen.fps ?? null,
+      physical_size_inch: data.physical_size_inch ?? null,
+      screen_scale: data.screen_scale ?? scaleDefault,
     };
     shown(saved);
     settingsRead = true;
@@ -823,15 +885,26 @@ async function saveSettings() {
     ? resolutionPick.value.split("x").map(Number)
     : [null, null];
   const fps = ratePick.value ? Number(ratePick.value) : null;
+  // An empty box is sent as nothing, which is the backend's default: the
+  // placeholder is a hint, not a value.
+  const inch = inchInput.value.trim() || null;
+  const scale = Number(scaleInput.value);
   try {
     const response = await fetch("/api/settings", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ screen: { width: size[0], height: size[1], fps } }),
+      body: JSON.stringify({
+        screen: { width: size[0], height: size[1], fps },
+        physical_size_inch: inch,
+        screen_scale: scale,
+      }),
     });
     const data = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(data.error || "HTTP " + response.status);
-    saved = { width: size[0], height: size[1], fps };
+    saved = {
+      width: size[0], height: size[1], fps,
+      physical_size_inch: inch, screen_scale: scale,
+    };
     shown(saved);
     setStamp.className = "stamp";
     setStamp.textContent = "已保存 · " + now();
@@ -910,6 +983,7 @@ async function rebootDevice() {
 }
 
 document.getElementById("set-reset").addEventListener("click", () => shown(saved));
+document.getElementById("set-scale").addEventListener("input", scaleChanged);
 document.getElementById("set-save").addEventListener("click", saveSettings);
 document.getElementById("set-restart").addEventListener("click", restartService);
 document.getElementById("set-reboot").addEventListener("click", () => askConfirm(

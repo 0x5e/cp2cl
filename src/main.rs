@@ -376,6 +376,10 @@ async fn main() -> Result<()> {
     // page can change it while the program runs.
     let settings = carlife_md::machine::Machine {
         screen: hooks.screen_chosen(),
+        physical: carlife_md::machine::Physical {
+            diagonal_inch: cfg.physical_inch(),
+            scale: cfg.screen_scale,
+        },
         name: hostname(),
         vendor: config::dt_vendor(),
         bt_address: config::bt_address(&cfg.bt_adapter),

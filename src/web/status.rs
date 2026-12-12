@@ -698,7 +698,9 @@ PRETTY_NAME=\"ImmortalWrt 23.05.3 r27840-6b0f2b1\"
     }
 
     /// The panel is the car's, so the page shows its physical size on the car's
-    /// side, next to the size the car named, and reads it from the answer.
+    /// side, next to the size the car named, and reads it from the answer. The
+    /// percent the size was worked out with travels with it, unexplained on the
+    /// page but there for anyone reading the answer.
     #[test]
     fn the_page_reads_the_panel_size_from_the_cars_half() {
         assert!(
@@ -706,10 +708,17 @@ PRETTY_NAME=\"ImmortalWrt 23.05.3 r27840-6b0f2b1\"
             "the page reads the field"
         );
         let status = empty_status();
-        status.carlife().with(|s| s.carlife.physical = Some((407, 229)));
+        status.carlife().with(|s| {
+            s.carlife.physical = Some(carlife_md::report::Physical {
+                width_mm: 195,
+                height_mm: 73,
+                scale: 150,
+            });
+        });
         let body = status.json();
-        assert_eq!(body["carlife"]["physical"]["width_mm"], 407);
-        assert_eq!(body["carlife"]["physical"]["height_mm"], 229);
+        assert_eq!(body["carlife"]["physical"]["width_mm"], 195);
+        assert_eq!(body["carlife"]["physical"]["height_mm"], 73);
+        assert_eq!(body["carlife"]["physical"]["scale"], 150);
     }
 
     /// The size in force is the `agreed` one, whoever named it: a number the
