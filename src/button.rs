@@ -8,7 +8,7 @@
 //! A hold is the way back from a pairing that is out of step: every phone this
 //! machine is paired with is unpaired, and the wired link is re-plugged — the
 //! same reset the settings page offers — so that the head unit enumerates the
-//! accessory again. Nothing else on the board can be reached without one, and
+//! device again in the form it started in. Nothing else on the board can be reached without one, and
 //! the state that needs clearing is exactly the state that keeps a phone from
 //! connecting. What the hold does is in `reset`, because the page does it too.
 

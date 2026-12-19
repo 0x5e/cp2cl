@@ -112,7 +112,8 @@ pub struct Snapshot {
 #[derive(Debug, Clone, Default)]
 pub struct Carlife {
     pub usb: Usb,
-    /// Whether the head unit has asked us to come back as an accessory.
+    /// Whether the device is in the accessory form, or still the phone a head
+    /// unit switches.
     pub accessory: bool,
     /// The AOA version answered when the head unit asked.
     pub aoa_version: Option<u16>,

@@ -72,8 +72,8 @@ pub async fn save(body: Bytes) -> Response {
     }
 }
 
-/// One replug of the wired link, which is what the car sees as the accessory
-/// coming back.
+/// One replug of the wired link: the device comes back in the form it started
+/// in, which is what the car sees as a fresh attach.
 pub async fn restart(Extension(replug): Extension<mpsc::Sender<()>>) -> Response {
     tracing::info!("web.restart_requested");
     match replug.try_send(()) {

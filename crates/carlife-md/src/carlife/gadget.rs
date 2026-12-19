@@ -7,15 +7,25 @@
 //! is what a head unit expects, since a car asks a device for a CarLife session
 //! and never the other way round.
 //!
-//! It presents itself as an accessory from the start, which is the one form a
-//! head unit talks CarLife to, so there is no phone to switch and no second
-//! enumeration to wait for. The one of the three requests that asks for the
-//! switch is answered as what the device already is, and followed by the edge
-//! the car asked to see: off the bus and back — see `SWITCH_GAP`.
+//! The device has two forms and comes up in one of them, which is the
+//! program's choice — see `Machine::accessory_first`. The accessory is the one
+//! a head unit talks CarLife to, and a head unit that already knows this device
+//! starts CarLife by itself when it sees one arrive. The phone is what a head
+//! unit that does not know it is given: it waits there until someone in the car
+//! asks for CarLife, and the car then switches it with a `start accessory`
+//! request. Either way the switch is the same device off the bus and back under
+//! the other numbers, and the one of the three requests that asks for the
+//! accessory form it is already in is answered with the edge the car asked to
+//! see — see `SWITCH_GAP`.
 //!
-//! A car that boots after this program misses the device arriving, so a device
-//! it has configured and left silent is put back on the bus on a beat until a
-//! session is up — see `RETRY`.
+//! When the program starts as the accessory, a car that boots after it misses
+//! the device arriving, so a device it has configured and left silent is put
+//! back on the bus on a beat until a session is up — see `RETRY`. A car that
+//! does not know this device says nothing to an accessory at all, so the beat
+//! gives up after `ATTEMPTS` and the device comes back as a phone. A program
+//! that starts as the phone never puts the device back on the bus on the beat:
+//! not even after a car has switched it to the accessory, which only happens
+//! on the car's own request and would be answered by the car's own handshake.
 
 use std::fs;
 use std::io;
@@ -25,7 +35,7 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context as TaskContext, Poll};
 use std::time::{Duration, Instant};
 
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, Context, Result};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::mpsc;
 
@@ -66,8 +76,58 @@ const EVENT_SETUP: u8 = 4;
 /// after this program has nothing left to notice: the attach it should have
 /// reacted to is in the past, and no amount of waiting brings it back. Putting
 /// the device back on the bus is a second attach, so this is tried again for as
-/// long as a car configures the device and runs nothing on it.
+/// long as a car configures the device and runs nothing on it — `ATTEMPTS`
+/// times, which is as long as a car that knows the device could take to come
+/// up.
 const RETRY: Duration = Duration::from_secs(3);
+
+/// How many times the accessory form is put back on the bus for a car that
+/// configures it and says nothing, before the device comes back as a phone.
+///
+/// A head unit that does not know this device says nothing to an accessory at
+/// all, and nothing the device does tells it apart from one that has not
+/// finished booting — so this is the only way to tell the two apart, and it is
+/// a count rather than a clock for that reason: an unplugged cable is not one
+/// of the tries.
+const ATTEMPTS: u32 = 10;
+
+/// What the beat does with an accessory the car has configured and left silent,
+/// given how many times it has already been put back on the bus.
+#[derive(Debug, PartialEq, Eq)]
+enum Beat {
+    /// Put it back once more, the `n`th time.
+    Again(u32),
+    /// Come back as a phone and wait for the car's own request.
+    Phone,
+}
+
+fn beat(tries: u32) -> Beat {
+    if tries >= ATTEMPTS {
+        Beat::Phone
+    } else {
+        Beat::Again(tries + 1)
+    }
+}
+
+/// The form this program starts in: the accessory where the machine has a
+/// record of a car that reached a session, the phone where it has none.
+fn starting_form(name: &str, manufacturer: &str, accessory_first: bool) -> desc::Identity {
+    let phone = desc::Identity::phone(name, manufacturer);
+    if accessory_first {
+        phone.accessory()
+    } else {
+        phone
+    }
+}
+
+/// `on` or `off`, for the line that says which form the device is in.
+fn state_of(identity: &desc::Identity) -> &'static str {
+    if identity.is_accessory() {
+        "on"
+    } else {
+        "off"
+    }
+}
 
 /// What the control endpoint tells the session loop.
 enum Event {
@@ -122,8 +182,12 @@ impl<'a> Md<'a> {
             mut replug,
             auth,
         } = self;
-        let identity = desc::Identity::accessory(&settings.name, &settings.vendor);
-        let (usb, endpoints) = Usb::open(&identity)?;
+        // The form the device comes up in, and comes back as when the page or
+        // the button asks for a restart. The phone is kept beside it because it
+        // is also what a car that says nothing to the accessory is given.
+        let phone = desc::Identity::phone(&settings.name, &settings.vendor);
+        let start = starting_form(&settings.name, &settings.vendor, settings.accessory_first);
+        let (usb, endpoints) = Usb::open(&start)?;
         let Endpoints {
             control,
             from_car,
@@ -136,11 +200,17 @@ impl<'a> Md<'a> {
             s.carlife.usb.controller = Some(usb.controller().to_string());
             s.carlife.usb.enumerated = Some(false);
         });
-        describe_identity(&ports.report, &identity);
+        describe_identity(&ports.report, &start);
 
-        // The form is not something a head unit asks for here, so it is said
-        // once, where the device is put on the bus.
-        tracing::info!("usb.accessory_mode state=on");
+        // Which form, and what decided it: the record of a car that reached a
+        // session is the only thing here that says a head unit might know this
+        // device.
+        tracing::info!(
+            "usb.start form={} reason={}",
+            if start.is_accessory() { "accessory" } else { "phone" },
+            if settings.accessory_first { "connection_record" } else { "no_connection_record" },
+        );
+        tracing::info!("usb.accessory_mode state={}", state_of(&start));
         tracing::info!("usb.waiting_for_host");
 
         let (events_tx, mut events_rx) = mpsc::channel(4);
@@ -148,27 +218,34 @@ impl<'a> Md<'a> {
         // form. Kept where the answers are given, since that is the only place
         // that asks.
         let edges = Arc::new(Mutex::new(None::<Instant>));
-        // The endpoint files come out of `Usb::open` as they came from the
-        // kernel, and are wrapped here: a read on one of them waits for the host,
-        // which is what tokio's blocking pool is for. The device goes back to
-        // `serve` and is cloned here because an answer to one of the three
-        // requests can put it off the bus and back.
+        // The device's two forms and the one gate every edge goes through. The
+        // endpoint files come out of `Usb::open` as they came from the kernel,
+        // and are wrapped here: a read on one of them waits for the host, which
+        // is what tokio's blocking pool is for.
+        let presence = Arc::new(Presence {
+            phone,
+            start,
+            usb: usb.clone(),
+            status: ports.report.clone(),
+            gate: tokio::sync::Mutex::new(()),
+            tries: Mutex::new(0),
+        });
         let controlling = tokio::spawn(control_loop(
-            usb.clone(),
+            presence.clone(),
             tokio::fs::File::from_std(control),
             events_tx,
-            ports.report.clone(),
             edges,
         ));
 
-        // What the controller says about the link is read while an event is being
-        // reported — see `usb::Usb::link` — and a replug is asked for through the
-        // same handle.
-        let bus = usb.clone();
+        // The page's restart, and the button's: off the bus and back in the
+        // form this program started in, so that a car which knows the device is
+        // given the accessory again and one that does not is given the phone.
+        let restarting = presence.clone();
         tokio::spawn(async move {
             while replug.recv().await.is_some() {
                 tracing::info!("usb.replug action=disconnect");
-                if let Err(e) = bus.replug().await {
+                restarting.forget();
+                if let Err(e) = restarting.restart().await {
                     tracing::error!("usb.replug_failed err={e:#}");
                 }
             }
@@ -177,8 +254,12 @@ impl<'a> Md<'a> {
         // A car that came up after this program did missed the attach, and a car
         // that is not talking on a device it configured is the one symptom of it
         // there is. Until a session is up, the device is put back on the bus on
-        // this beat — which is the attach it missed, once every `RETRY`.
-        let bouncing = usb.clone();
+        // this beat — which is the attach it missed, once every `RETRY`. Only a
+        // program that started as the accessory has this beat at all: one that
+        // started as the phone keeps the device on the bus from beginning to
+        // end, even once a car has switched it to the accessory, because that
+        // switch is the car's own doing and so is the handshake that follows it.
+        let bouncing = presence.clone();
         let state = ports.report.clone();
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(RETRY);
@@ -192,9 +273,30 @@ impl<'a> Md<'a> {
                 if !state.usb_enumerated() || state.session_up() {
                     continue;
                 }
-                tracing::info!("usb.replug reason=no_carlife_session");
-                if let Err(e) = bouncing.replug().await {
-                    tracing::error!("usb.replug_failed err={e:#}");
+                // The form the program started in decides whether the beat runs
+                // at all: a phone start is never put back, even once a car has
+                // switched it to the accessory. The current form is the phone
+                // only after a fallback, which ends the beat.
+                if !bouncing.start.is_accessory() || !bouncing.usb.identity().is_accessory() {
+                    continue;
+                }
+                match beat(bouncing.tries()) {
+                    Beat::Again(attempt) => {
+                        bouncing.count();
+                        tracing::info!("usb.replug reason=no_carlife_session attempt={attempt}");
+                        if let Err(e) = bouncing.accessory().await {
+                            tracing::error!("usb.replug_failed err={e:#}");
+                        }
+                    }
+                    Beat::Phone => {
+                        // A car that does not know this device says nothing to an
+                        // accessory, whatever it is given: what it needs is the
+                        // phone, and the request it sends when it is asked.
+                        tracing::info!("usb.fallback reason=accessory_silent attempts={ATTEMPTS}");
+                        if let Err(e) = bouncing.phone().await {
+                            tracing::error!("usb.replug_failed err={e:#}");
+                        }
+                    }
                 }
             }
         });
@@ -202,10 +304,12 @@ impl<'a> Md<'a> {
         while let Some(event) = events_rx.recv().await {
             match event {
                 // A session starts the moment a head unit has configured the
-                // device, and nothing here waits for a greeting first: an
-                // accessory is what the car came to find. Until the car says the
-                // first thing on the channel a session is silent, so a car that
-                // configured the device and has not spoken yet costs nothing.
+                // device, whichever form it configured: a car that talks CarLife
+                // straight away gets one here, and one that does the handshake
+                // gets one once it has enumerated the accessory. Until the car
+                // says the first thing on the channel a session is silent, so a
+                // car that configured the device and has not spoken yet costs
+                // nothing.
                 Event::Enabled => {
                     ports.report.with(|s| s.carlife.usb.enumerated = Some(true));
                     match bulk(&from_car, &to_car) {
@@ -225,8 +329,9 @@ impl<'a> Md<'a> {
                                 // A session that ends because the device left the
                                 // bus is not one that failed: every transfer on a
                                 // disabled endpoint comes back with `ESHUTDOWN`, and
-                                // what took the device away — a replug, or the car
-                                // unplugging — reports itself where it happens.
+                                // what took the device away — a replug, a switch
+                                // between the two forms, or the car unplugging —
+                                // reports itself where it happens.
                                 if !off_bus(&e) {
                                     tracing::warn!("usb.session_failed err={e:#}");
                                 }
@@ -260,16 +365,88 @@ fn off_bus(e: &anyhow::Error) -> bool {
         .is_some_and(|e| e.raw_os_error() == Some(libc::ESHUTDOWN))
 }
 
+/// The device's two forms, and the one gate every edge goes through.
+///
+/// A form change takes the gadget off the controller and puts it back, and a
+/// second one while the first is in flight finds the gadget half way — or bound
+/// again — so they are taken one at a time here, and each reports the form the
+/// device came back as.
+struct Presence {
+    /// The phone form: what a car that says nothing to the accessory is given,
+    /// and what it switches.
+    phone: desc::Identity,
+    /// The form this program started in, which a restart comes back as.
+    start: desc::Identity,
+    usb: Usb,
+    status: Arc<Report>,
+    gate: tokio::sync::Mutex<()>,
+    /// How many times the accessory form has been put back on the bus for a car
+    /// that said nothing, since the device was last in another form or
+    /// restarted.
+    tries: Mutex<u32>,
+}
+
+impl Presence {
+    /// Puts the device back on the bus as `identity`, whatever form it is in
+    /// now. Going back to the form it is already in is the replug the beat and
+    /// the restart are made of.
+    async fn back(&self, identity: &desc::Identity) -> Result<()> {
+        let _one = self.gate.lock().await;
+        let was = self.usb.identity();
+        self.usb.reidentify(identity).await?;
+        describe_identity(&self.status, identity);
+        if was.is_accessory() != identity.is_accessory() {
+            // A new form starts with a clean count: the tries belong to the car
+            // that was in front of the form before.
+            self.forget();
+            tracing::info!("usb.accessory_mode state={}", state_of(identity));
+        }
+        tracing::info!("usb.device identity={:?}", identity.describe());
+        Ok(())
+    }
+
+    /// Puts the device back as the phone, so that the whole handshake is the
+    /// car's to do again.
+    async fn phone(&self) -> Result<()> {
+        self.back(&self.phone).await
+    }
+
+    /// Puts it back as the accessory a `start accessory` request asks for,
+    /// which it may already be: either way the car sees it leave and return,
+    /// which is how it tells a switch that worked from one that failed.
+    async fn accessory(&self) -> Result<desc::Identity> {
+        let accessory = self.usb.identity().accessory();
+        self.back(&accessory).await?;
+        Ok(accessory)
+    }
+
+    /// Puts it back as the form this program started in.
+    async fn restart(&self) -> Result<()> {
+        self.back(&self.start).await
+    }
+
+    fn tries(&self) -> u32 {
+        *self.tries.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn count(&self) {
+        *self.tries.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+    }
+
+    fn forget(&self) {
+        *self.tries.lock().unwrap_or_else(|e| e.into_inner()) = 0;
+    }
+}
+
 /// Reads the control endpoint for the life of the process.
 ///
 /// It owns the endpoint because it is also what answers on it: a setup event and
 /// the reply to it are two halves of the same exchange, and nothing else may
 /// interleave with them.
 async fn control_loop(
-    usb: Usb,
+    presence: Arc<Presence>,
     mut ep0: tokio::fs::File,
     events: mpsc::Sender<Event>,
-    status: Arc<Report>,
     edges: Arc<Mutex<Option<Instant>>>,
 ) {
     loop {
@@ -291,7 +468,7 @@ async fn control_loop(
                 let _ = events.send(Event::Disabled).await;
             }
             EVENT_SETUP => {
-                if let Err(e) = answer(&usb, &mut ep0, &raw, &status, &edges).await {
+                if let Err(e) = answer(&presence, &mut ep0, &raw, &edges).await {
                     tracing::warn!("usb.control_unanswered err={e:#}")
                 }
             }
@@ -309,14 +486,14 @@ async fn control_loop(
 /// request that has one is always read, whatever the request is, because a
 /// device that ignores it leaves the host waiting.
 async fn answer(
-    usb: &Usb,
+    presence: &Presence,
     ep0: &mut tokio::fs::File,
     raw: &[u8; 12],
-    status: &Report,
     edges: &Mutex<Option<Instant>>,
 ) -> Result<()> {
     let setup = desc::Setup::decode(raw).ok_or_else(|| anyhow!("a setup event with no setup packet"))?;
     received(&setup);
+    let status = &presence.status;
 
     match setup.accessory() {
         // "What version of the accessory protocol do you speak?"
@@ -349,25 +526,37 @@ async fn answer(
         }
         // "Switch to accessory mode and re-enumerate."
         //
-        // The device has been the accessory since it was put on the bus, so
-        // there is nothing to write and nothing to call itself. The
-        // re-enumeration is what the request is for, though, and a car that is
-        // never shown the device go and come back has no way to tell a switch
-        // that worked from one that failed. So the edge is given: off the bus and
-        // back under the same numbers, which is what a phone does. The request is
-        // ended first, because the host is sitting in the transfer and it is the
-        // device that closes it — see `complete`.
+        // The request has to be ended before the device is taken away: the host
+        // is sitting in this transfer, and it is the device that closes it. See
+        // `complete`.
         Some(desc::Accessory::Start) => {
             complete(ep0).await?;
-            if !give_edge(edges) {
-                exchange(&setup, format_args!("result=already_accessory"));
+            if presence.usb.identity().is_accessory() {
+                // Already what the car asked for, so nothing has to be switched
+                // — but the re-enumeration is what the request is for: a car
+                // that is never shown the device go and come back has no way to
+                // tell a switch that worked from one that failed. It gets that
+                // edge under the same numbers, one per `SWITCH_GAP`, and never
+                // across a live session, which the edge would end.
+                if status.session_up() || !give_edge(edges) {
+                    exchange(&setup, format_args!("result=already_accessory"));
+                    return Ok(());
+                }
+                exchange(&setup, format_args!("result=already_accessory edge=replug"));
+                tokio::time::sleep(SETTLE).await;
+                if let Err(e) = presence.accessory().await {
+                    tracing::error!("usb.replug_failed err={e:#}");
+                }
                 return Ok(());
             }
-            exchange(&setup, format_args!("result=already_accessory edge=replug"));
+            // The switch itself: the same device off the bus and back under the
+            // accessory's numbers.
             tokio::time::sleep(SETTLE).await;
-            if let Err(e) = usb.replug().await {
-                tracing::error!("usb.replug_failed err={e:#}");
-            }
+            let accessory = presence
+                .accessory()
+                .await
+                .context("switching the device to its accessory form")?;
+            exchange(&setup, format_args!("result=ok identity={:?}", accessory.describe()));
             Ok(())
         }
         // Not one of the three. Where it carries data, the data is still read.
@@ -465,11 +654,11 @@ fn give_edge(last: &Mutex<Option<Instant>>) -> bool {
 
 /// The numbers and strings of the device descriptor, as a host reads them.
 ///
-/// Reported once, where the device is put on the bus: it has one form, and a
-/// head unit reads it off the wire before this program has heard from it.
+/// Reported wherever the device is put on the bus, in whichever form it is put
+/// there: the page says which form the car is looking at.
 fn describe_identity(status: &Report, identity: &desc::Identity) {
     status.with(|s| {
-        s.carlife.accessory = true;
+        s.carlife.accessory = identity.is_accessory();
         s.carlife.usb.vid = Some(identity.vid);
         s.carlife.usb.pid = Some(identity.pid);
         s.carlife.usb.manufacturer = Some(identity.manufacturer.clone());
@@ -675,6 +864,36 @@ mod tests {
 
     fn message() -> Vec<u8> {
         frame::encode(frame::CMD, 0x0001_8001, 0, &[0x08, 0x03, 0x10, 0x00])
+    }
+
+    /// The form is the program's choice, and the record of a car that reached a
+    /// session is the only thing that says a head unit might know this device.
+    #[test]
+    fn a_machine_with_no_record_starts_as_a_phone_and_one_with_a_record_as_an_accessory() {
+        let phone = starting_form("nanopi-duo2", "friendlyarm", false);
+        assert!(!phone.is_accessory(), "a phone is what a car that does not know us switches");
+        assert_eq!((phone.vid, phone.pid), (0x18d1, 0x4ee1));
+
+        let accessory = starting_form("nanopi-duo2", "friendlyarm", true);
+        assert!(accessory.is_accessory());
+        assert_eq!((accessory.vid, accessory.pid), (0x18d1, 0x2d00));
+
+        // The same device either way: only the numbers differ.
+        assert_eq!(accessory.manufacturer, phone.manufacturer);
+        assert_eq!(accessory.product, phone.product);
+        assert_eq!(accessory.serial, phone.serial);
+    }
+
+    /// Ten tries is as long as a car that knows the device could take to come
+    /// up; one that does not is given the phone rather than a device that keeps
+    /// leaving.
+    #[test]
+    fn the_beat_gives_the_accessory_ten_tries_and_then_the_phone() {
+        for tries in 0..ATTEMPTS {
+            assert_eq!(beat(tries), Beat::Again(tries + 1));
+        }
+        assert_eq!(beat(ATTEMPTS), Beat::Phone);
+        assert_eq!(beat(ATTEMPTS + 1), Beat::Phone, "and it stays there");
     }
 
     #[tokio::test]

@@ -383,6 +383,12 @@ async fn main() -> Result<()> {
         name: hostname(),
         vendor: config::dt_vendor(),
         bt_address: config::bt_address(&cfg.bt_adapter),
+        // A record of a car that reached a session is the only thing here that
+        // says a head unit might already know this device, and so start CarLife
+        // by itself when it sees the accessory arrive. Without one the device
+        // comes up as a phone, which is the form a car that does not know it
+        // does its handshake with.
+        accessory_first: cfg.last_carlife_conn.is_some(),
         data_dir,
     };
 

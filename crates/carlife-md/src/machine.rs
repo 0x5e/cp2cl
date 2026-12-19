@@ -114,6 +114,11 @@ pub struct Machine {
     pub vendor: String,
     /// The Bluetooth controller's own address.
     pub bt_address: String,
+    /// Whether the wired device comes up as the accessory a head unit talks
+    /// CarLife to, rather than as the phone it switches. True where the machine
+    /// has a record of a car that reached a session, which is the only thing
+    /// that says a head unit might already know this device.
+    pub accessory_first: bool,
     /// Where the firmware installs this half's credentials.
     pub data_dir: PathBuf,
 }
@@ -127,6 +132,7 @@ impl Default for Machine {
             name: "cp2cl".to_string(),
             vendor: "Unknown".to_string(),
             bt_address: "00:11:22:33:44:55".to_string(),
+            accessory_first: false,
             data_dir: PathBuf::new(),
         }
     }

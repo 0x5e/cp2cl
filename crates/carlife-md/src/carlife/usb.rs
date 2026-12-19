@@ -2,8 +2,9 @@
 //! FunctionFS instance the accessory interface runs on, the descriptors written
 //! into its control endpoint, and the bind to the controller.
 //!
-//! This half used to belong to the board. It is here because the device has to be
-//! able to leave the bus and come back — the attach a fresh cable makes — which
+//! This half used to belong to the board. It is here because the device has two
+//! states — a phone, and the accessory a head unit asks it to become — and moving
+//! between them means taking the device off the bus and putting it back, which
 //! only code that owns it can do. What the board keeps is its radio; see README,
 //! "Setting the board up".
 //!
@@ -15,6 +16,7 @@ use std::fs;
 use std::io::{self, Write};
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
@@ -37,13 +39,14 @@ const SQUATTER: &str = "g_mass_storage";
 /// Where the controller is named. Every board that can present a USB device has
 /// one; a board with two would present two.
 const CONTROLLER_DIR: &str = "/sys/class/udc";
-/// How long the device stays off the bus between the two halves of a replug.
+/// How long the device stays off the bus between its two forms.
 ///
 /// The pull-up is dropped and raised from a work queue, and the host has seen
 /// nothing until it has actually gone down. Coming back inside that window is a
 /// device the host never saw leave: it stops enumerating anything, and the
 /// device that came back sits there unconfigured. So this gap is not a pause —
-/// it is the disconnect the host is waiting for.
+/// it is the disconnect the host is waiting for. The host's own side of an AOA
+/// switch allows for seconds.
 const REATTACH: Duration = Duration::from_millis(500);
 /// How long a gadget directory is given to become removable, and how many times
 /// it is asked. A lazy unmount finishes on its own schedule; this is long enough
@@ -52,11 +55,14 @@ const CLEAR_ATTEMPTS: usize = 4;
 const CLEAR_RETRY: Duration = Duration::from_millis(100);
 
 /// The gadget this program composed, by path and by controller. Cheap to copy:
-/// it holds a path and a name.
+/// it holds a path, a name and a shared note of what the device calls itself.
 #[derive(Clone)]
 pub struct Usb {
     root: PathBuf,
     controller: String,
+    /// The numbers and strings the gadget currently carries, which only
+    /// `reidentify` changes and only while the device is off the bus.
+    identity: Arc<Mutex<Identity>>,
 }
 
 /// The three endpoint files of the accessory interface.
@@ -89,6 +95,7 @@ impl Usb {
         let usb = Self {
             root: Path::new(CONFIGFS).join(NAME),
             controller: controller()?,
+            identity: Arc::new(Mutex::new(identity.clone())),
         };
 
         let endpoints = match usb.compose(identity) {
@@ -167,10 +174,30 @@ impl Usb {
         })
     }
 
-    /// Takes the device off the bus and puts it back, which is what a head unit
-    /// sees as the accessory arriving again.
-    pub async fn replug(&self) -> Result<()> {
+    /// What the device currently calls itself.
+    pub fn identity(&self) -> Identity {
+        self.identity.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Takes the device off the bus, changes what it calls itself, and puts it
+    /// back.
+    ///
+    /// This is how the device changes form: a `start accessory` request asks
+    /// for the accessory a head unit talks CarLife to, and a car that has gone
+    /// quiet is given the phone this program starts as, so that the whole
+    /// handshake is done again. Either way it is not a different device, but the
+    /// same one coming back in its other form, which is the only way a host gets
+    /// to see a device it did not enumerate. The endpoint files stay open across
+    /// it — FunctionFS keeps them, and the descriptors do not change.
+    ///
+    /// A bound gadget cannot be bound again, and its numbers cannot be
+    /// rewritten while it is, which is why the unbind comes first.
+    pub async fn reidentify(&self, identity: &Identity) -> Result<()> {
         self.unbind()?;
+        self.write_identity(identity)?;
+        *self.identity.lock().unwrap_or_else(|e| e.into_inner()) = identity.clone();
+        // See REATTACH: the device has to be gone for long enough that the host
+        // notices, and this is the only moment it is.
         tokio::time::sleep(REATTACH).await;
         self.bind()
     }
